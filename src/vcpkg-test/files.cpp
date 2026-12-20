@@ -5,6 +5,7 @@
 #include <vcpkg/base/chrono.h>
 #include <vcpkg/base/diagnostics.h>
 #include <vcpkg/base/files.h>
+#include <vcpkg/base/message_sinks.h>
 #include <vcpkg/base/strings.h>
 
 #include <iostream>
@@ -1127,6 +1128,45 @@ TEST_CASE ("file times", "[files]")
     fs.remove(temp_file, ec);
     CHECK_EC_ON_FILE(temp_file, ec);
 }
+
+#if defined(_WIN32)
+TEST_CASE ("exclusive file lock waits while the lock file is delete pending", "[files]")
+{
+    // The lock file is opened with FILE_FLAG_DELETE_ON_CLOSE. Between the previous holder closing its handle and the
+    // file system deleting the file, CreateFileW fails with ERROR_ACCESS_DENIED (STATUS_DELETE_PENDING). That is
+    // contention, not an error.
+    urbg_t urbg;
+    auto& fs = setup();
+    const auto lock_path = base_temporary_directory() / get_random_filename(urbg, "_delete_pending_lock");
+    INFO("lock file is: " << lock_path.native());
+
+    const auto wide_path = Strings::to_utf16(lock_path.native());
+    HANDLE pending = ::CreateFileW(wide_path.c_str(),
+                                   DELETE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr,
+                                   OPEN_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL,
+                                   nullptr);
+    REQUIRE(pending != INVALID_HANDLE_VALUE);
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    REQUIRE(::SetFileInformationByHandle(pending, FileDispositionInfo, &disposition, sizeof(disposition)));
+
+    // The file stays delete pending until this handle is closed
+    std::thread closer([pending] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        ::CloseHandle(pending);
+    });
+
+    SinkBufferedDiagnosticContext context{null_sink};
+    auto lock = fs.try_take_exclusive_file_lock(context, lock_path);
+    closer.join();
+    CHECK(context.to_string() == "");
+    REQUIRE(lock);
+    lock.reset();
+    CHECK_FALSE(fs.exists(lock_path, IgnoreErrors{}));
+}
+#endif // ^^^ _WIN32
 
 TEST_CASE ("LinesCollector", "[files]")
 {

@@ -4331,9 +4331,20 @@ namespace vcpkg
             stdfs::path native;
             ExclusiveFileLock(const Path& path, std::error_code& ec) : native(to_stdfs_path(path)) { ec.clear(); }
 
+            // RtlGetLastNtStatus is exported by ntdll.dll but not declared in the SDK headers
+            using RtlGetLastNtStatusFn = LONG(NTAPI*)();
+            static RtlGetLastNtStatusFn get_rtl_get_last_nt_status()
+            {
+                static const auto fn = reinterpret_cast<RtlGetLastNtStatusFn>(
+                    reinterpret_cast<void*>(::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "RtlGetLastNtStatus")));
+                return fn;
+            }
+
             Optional<bool> lock_attempt(DiagnosticContext& context)
             {
                 Checks::check_exit(VCPKG_LINE_INFO, handle == INVALID_HANDLE_VALUE);
+                // Resolved before CreateFileW, so that resolving it can't change the last NT status
+                const auto rtl_get_last_nt_status = get_rtl_get_last_nt_status();
                 handle = CreateFileW(native.c_str(),
                                      FILE_GENERIC_READ | DELETE,
                                      0 /* no sharing */,
@@ -4348,6 +4359,16 @@ namespace vcpkg
 
                 const auto err = GetLastError();
                 if (err == ERROR_SHARING_VIOLATION)
+                {
+                    return false;
+                }
+
+                // The previous holder closed its handle, but the file system hasn't deleted the file yet
+                // (FILE_FLAG_DELETE_ON_CLOSE). CreateFileW reports STATUS_DELETE_PENDING as ERROR_ACCESS_DENIED,
+                // locally and over SMB. That is contention as well; a missing permission is still an error.
+                constexpr LONG status_delete_pending = static_cast<LONG>(0xC0000056L);
+                if (err == ERROR_ACCESS_DENIED && rtl_get_last_nt_status &&
+                    rtl_get_last_nt_status() == status_delete_pending)
                 {
                     return false;
                 }
