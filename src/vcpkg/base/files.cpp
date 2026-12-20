@@ -2608,6 +2608,7 @@ namespace vcpkg
                 return 0;
             }
 
+            ec.clear();
             return st.st_size;
 #endif // defined(_WIN32)
         }

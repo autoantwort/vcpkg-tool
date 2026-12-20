@@ -29,8 +29,8 @@ namespace
 
     // When a journal generation has this many files, a new generation is started
     constexpr uint64_t MAX_JOURNAL_FILES_PER_GENERATION = 1000;
-    // How long to wait for the cache-wide lock
-    constexpr std::chrono::seconds LOCK_TIMEOUT{60};
+    // Journal timestamps outside of [0, 9999-12-31] are invalid; this also keeps the conversion to file times in range
+    constexpr int64_t MAX_JOURNAL_UNIX_SECONDS = 253'402'300'799;
 
     bool is_lower_hex(StringView text) noexcept
     {
@@ -285,19 +285,19 @@ namespace vcpkg
             double days = duration_cast<duration<double, std::ratio<24 * 60 * 60>>>(settings.max_age).count();
             obj.insert(JsonIdMaxAgeInDays, Json::Value::number(days));
         }
-        if (settings.keep_available_percentage)
-        {
-            obj.insert(JsonIdKeepAvailableInPercentage, Json::Value::number(settings.keep_available_percentage));
-        }
+        // Always written: a missing field means the default, which is not 0
+        obj.insert(JsonIdKeepAvailableInPercentage, Json::Value::number(settings.keep_available_percentage));
         return obj;
     }
 
     FilesCacheManager::FilesCacheManager(DiagnosticContext& context,
                                          const Filesystem& fs,
-                                         const Path& archives_root_dir)
+                                         const Path& archives_root_dir,
+                                         std::chrono::seconds lock_timeout)
         : m_fs(fs)
         , m_archives_root_dir(archives_root_dir)
         , m_sync_root_dir(archives_root_dir / FileSync)
+        , m_lock_timeout(lock_timeout)
         , m_settings(get_files_cache_settings(context, fs, archives_root_dir / FileSettingsDotJson)
                          .value_or(FilesCacheSettings{}))
     {
@@ -390,7 +390,7 @@ namespace vcpkg
         const auto lock_path = m_sync_root_dir / FileLock;
         // try_take_exclusive_file_lock waits about 1.5 seconds. Other instances hold the lock only briefly, so keep
         // trying for a while, but not forever in case an instance hangs while holding it.
-        const auto deadline = std::chrono::steady_clock::now() + LOCK_TIMEOUT;
+        const auto deadline = std::chrono::steady_clock::now() + m_lock_timeout;
         std::unique_ptr<IExclusiveFileLock> lock;
         SinkBufferedDiagnosticContext lock_context{null_sink};
         do
@@ -622,7 +622,9 @@ namespace vcpkg
         {
             auto size = Strings::strto<uint64_t>(fields[1]);
             auto seconds = Strings::strto<int64_t>(fields[2]);
-            if (size && seconds)
+            // Out of range values can only come from a corrupt journal; they would overflow the computations below
+            if (size && *size.get() <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) && seconds &&
+                *seconds.get() >= 0 && *seconds.get() <= MAX_JOURNAL_UNIX_SECONDS)
             {
                 add_archive(fields[0], *size.get(), unix_seconds_to_file_time(*seconds.get()));
             }
@@ -658,7 +660,6 @@ namespace vcpkg
         std::string content;
         if (!scan_cache)
         {
-            m_generation = generation;
             for (const auto& archive : m_archives)
             {
                 fmt::format_to(std::back_inserter(content),
@@ -672,7 +673,7 @@ namespace vcpkg
         {
             enter_generation(generation);
             // Only completed archives in the "<root>/<abi prefix>/<abi>.zip" layout are managed. Other files, such as
-            // in-progress uploads ("<abi>.zip.<pid>"), the sync directory or files of the user, are never deleted.
+            // in-progress uploads ("<abi>.zip.<uuid>"), the sync directory or files of the user, are never deleted.
             for (const auto& parent_dir : m_fs.get_directories_non_recursive(m_archives_root_dir, IgnoreErrors{}))
             {
                 const auto prefix = parent_dir.filename();
@@ -689,13 +690,15 @@ namespace vcpkg
                         continue;
                     }
 
-                    const auto size = m_fs.file_size(path, ec);
-                    if (ec)
+                    // A fresh error code per archive: one that vanished must not cause the following ones to be skipped
+                    std::error_code archive_ec;
+                    const auto size = m_fs.file_size(path, archive_ec);
+                    if (archive_ec)
                     {
                         continue;
                     }
-                    const auto time = m_settings.last_time(m_fs, path, ec);
-                    if (ec)
+                    const auto time = m_settings.last_time(m_fs, path, archive_ec);
+                    if (archive_ec)
                     {
                         continue;
                     }
@@ -707,23 +710,42 @@ namespace vcpkg
             }
         }
 
-        WriteFilePointer first_file(journal_path(generation, 1), Append::NO, Overwrite::NO, ec);
+        // Undoes the new generation, so that no instance uses an incomplete one. If the cache was scanned, the state is
+        // discarded and the next attempt starts over; otherwise this instance stays in the previous generation.
+        const auto abandon_generation = [&](const Path& failed_path) {
+            Debug::println("Failed to create ", failed_path, ": ", ec.message());
+            m_reserved_journal_file = WriteFilePointer();
+            m_fs.remove_all(generation_path(generation), IgnoreErrors{});
+            if (scan_cache)
+            {
+                enter_generation(0);
+            }
+            return false;
+        };
+
+        const auto first_path = journal_path(generation, 1);
+        WriteFilePointer first_file(first_path, Append::NO, Overwrite::NO, ec);
         if (ec)
         {
-            Debug::println("Failed to create ", journal_path(generation, 1), ": ", ec.message());
-            return false;
+            return abandon_generation(first_path);
         }
-        first_file.write(content.data(), 1, content.size());
+        const bool written = first_file.write(content.data(), 1, content.size()) == content.size();
         first_file.close();
-        m_sequence = 1;
-
-        m_reserved_journal_file = WriteFilePointer(journal_path(generation, 2), Append::NO, Overwrite::NO, ec);
-        if (ec)
+        if (!written)
         {
-            Debug::println("Failed to create ", journal_path(generation, 2), ": ", ec.message());
-            return false;
+            ec = std::make_error_code(std::errc::io_error);
+            return abandon_generation(first_path);
         }
 
+        const auto second_path = journal_path(generation, 2);
+        m_reserved_journal_file = WriteFilePointer(second_path, Append::NO, Overwrite::NO, ec);
+        if (ec)
+        {
+            return abandon_generation(second_path);
+        }
+
+        m_generation = generation;
+        m_sequence = 1;
         return true;
     }
 

@@ -1129,6 +1129,23 @@ TEST_CASE ("file times", "[files]")
     CHECK_EC_ON_FILE(temp_file, ec);
 }
 
+TEST_CASE ("file_size clears the error code on success", "[files]")
+{
+    urbg_t urbg;
+    auto& fs = setup();
+    const auto temp_file = base_temporary_directory() / get_random_filename(urbg, "_file_size");
+    INFO("temp file is: " << temp_file.native());
+    fs.write_contents(temp_file, "12345", VCPKG_LINE_INFO);
+
+    // an error code reused from a failed call, e.g. for a file that vanished
+    std::error_code ec;
+    (void)fs.file_size(Path(temp_file.native() + ".missing"), ec);
+    REQUIRE(ec);
+    CHECK(fs.file_size(temp_file, ec) == 5);
+    CHECK(!ec);
+    fs.remove(temp_file, VCPKG_LINE_INFO);
+}
+
 #if defined(_WIN32)
 TEST_CASE ("exclusive file lock waits while the lock file is delete pending", "[files]")
 {

@@ -15,6 +15,7 @@
 #include <vcpkg/base/system.h>
 #include <vcpkg/base/system.process.h>
 #include <vcpkg/base/util.h>
+#include <vcpkg/base/uuid.h>
 #include <vcpkg/base/xmlserializer.h>
 
 #include <vcpkg/archives.h>
@@ -319,13 +320,21 @@ namespace
 
                 // First move or copy the archive to a temporary file next to its final location, outside of the cache
                 // lock because a copy can take a while. This also avoids races between different vcpkg instances
-                // trying to upload the same archive, e.g. if 2 machines try to upload to a shared binary cache.
-                const auto archive_temp_path = Path(fmt::format("{}.{}", archive_path.native(), get_process_id()));
+                // trying to upload the same archive, e.g. if 2 machines try to upload to a shared binary cache. A
+                // process id is not unique across machines or containers, so the name has a random part.
+                const auto archive_temp_path =
+                    Path(fmt::format("{}.{}", archive_path.native(), generate_random_UUID()));
                 std::error_code ec;
                 bool staged = false;
                 if (can_attempt_rename)
                 {
                     fs.rename(zip_path, archive_temp_path, ec);
+                    if (ec && ec != std::make_error_condition(std::errc::cross_device_link))
+                    {
+                        // e.g. a scanner briefly has the archive open; retrying can't help on different file systems
+                        fs.rename_with_retry(zip_path, archive_temp_path, ec);
+                    }
+
                     // the rename fails if buildtrees and the binary cache are on different file systems
                     staged = !ec;
                 }

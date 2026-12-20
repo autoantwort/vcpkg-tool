@@ -12,6 +12,7 @@
 
 #include <math.h>
 
+#include <algorithm>
 #include <atomic>
 #include <type_traits>
 
@@ -1478,8 +1479,18 @@ namespace vcpkg::Json
                         break;
                     }
                     case VK::Number:
+                    {
+                        const auto start = buffer.size();
                         fmt::format_to(std::back_inserter(buffer), FMT_COMPILE("{}"), value.number(VCPKG_LINE_INFO));
+                        // Keep integral values like 4.0 a Number when the text is parsed again, instead of an Integer
+                        if (std::all_of(buffer.begin() + start, buffer.end(), [](char c) {
+                                return c == '-' || ParserBase::is_ascii_digit(c);
+                            }))
+                        {
+                            buffer.append(".0");
+                        }
                         break;
+                    }
                     case VK::String:
                     {
                         append_quoted_json_string(value.string(VCPKG_LINE_INFO));

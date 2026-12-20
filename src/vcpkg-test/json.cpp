@@ -11,7 +11,7 @@
 template<size_t Sz>
 static auto u8_string_to_char_string(const char8_t (&literal)[Sz]) -> const char (&)[Sz]
 {
-    return reinterpret_cast<const char (&)[Sz]>(literal);
+    return reinterpret_cast<const char(&)[Sz]>(literal);
 }
 
 #define U8_STR(s) (u8_string_to_char_string(u8"" s))
@@ -197,7 +197,7 @@ TEST_CASE ("JSON parse floats with exponent", "[json]")
 
 TEST_CASE ("JSON stringify and parse numbers round trip", "[json]")
 {
-    for (double value : {0.00001, 1e20, 4.0, 0.000000001, 123.456, -1e-300})
+    for (double value : {0.00001, 1e20, 4.0, 0.000000001, 123.456, -1e-300, 0.0, -0.0, -7.0})
     {
         INFO(value);
         auto text = Json::stringify(Value::number(value));
@@ -205,8 +205,14 @@ TEST_CASE ("JSON stringify and parse numbers round trip", "[json]")
         auto res = Json::parse(text, "test");
         REQUIRE(res);
         REQUIRE(res.get()->value.is_number());
+        // integral values must stay Numbers, which compare unequal to Integers
+        REQUIRE(!res.get()->value.is_integer());
         REQUIRE(res.get()->value.number(VCPKG_LINE_INFO) == value);
+        REQUIRE(res.get()->value == Value::number(value));
     }
+
+    CHECK(Json::stringify(Value::number(4.0)) == "4.0\n");
+    CHECK(Json::stringify(Value::integer(4)) == "4\n");
 }
 
 TEST_CASE ("JSON parse arrays", "[json]")

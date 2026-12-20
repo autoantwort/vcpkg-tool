@@ -93,7 +93,13 @@ namespace vcpkg
      */
     struct FilesCacheManager
     {
-        FilesCacheManager(DiagnosticContext& context, const Filesystem& fs, const Path& archives_root_dir);
+        // How long store() waits for the cache-wide lock before it stores without size management
+        static constexpr std::chrono::seconds DEFAULT_LOCK_TIMEOUT{60};
+
+        FilesCacheManager(DiagnosticContext& context,
+                          const Filesystem& fs,
+                          const Path& archives_root_dir,
+                          std::chrono::seconds lock_timeout = DEFAULT_LOCK_TIMEOUT);
 
         // Moves staged_path, a file on the same file system as the cache, to archive_path.
         // If the archive is not stored, staged_path is deleted.
@@ -140,6 +146,7 @@ namespace vcpkg
         const Filesystem& m_fs;
         Path m_archives_root_dir;
         Path m_sync_root_dir;
+        std::chrono::seconds m_lock_timeout;
         FilesCacheSettings m_settings;
 
         struct ArchiveInfo

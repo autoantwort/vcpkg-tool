@@ -198,6 +198,19 @@ TEST_CASE ("files cache settings serialization round trip", "[files-cache]")
     CHECK(parsed.get()->keep_available_percentage == settings.keep_available_percentage);
 }
 
+TEST_CASE ("files cache settings serialization keeps a disabled free space check", "[files-cache]")
+{
+    // 0 disables the check, while a missing field means the default of 4 percent
+    FilesCacheSettings settings;
+    settings.delete_policy = DeletePolicy::OldestAccessDate;
+    settings.max_size_in_bytes = 1'000'000;
+    settings.keep_available_percentage = 0;
+
+    auto parsed = parse(Json::stringify(serialize_files_cache_settings(settings)));
+    REQUIRE(parsed.has_value());
+    CHECK(parsed.get()->keep_available_percentage == 0);
+}
+
 TEST_CASE ("files cache manager creates default settings", "[files-cache]")
 {
     TestCache cache("files-cache-default-settings");
@@ -382,10 +395,16 @@ TEST_CASE ("files cache manager ignores invalid journal entries", "[files-cache]
                                                "+{};not-a-number;0\n"
                                                "+{};5;0\n" // the archive doesn't exist
                                                "-{}\n"
-                                               "+{};7;0", // incomplete line of a crashed instance
+                                               "+{};5;9223372036854775807\n"  // out of range time
+                                               "+{};5;-1\n"                   // negative time
+                                               "+{};18446744073709551615;0\n" // out of range size
+                                               "+{};7;0",                     // incomplete line of a crashed instance
                                                make_abi(1),
                                                make_abi(2),
                                                make_abi(3),
+                                               make_abi(6),
+                                               make_abi(7),
+                                               make_abi(8),
                                                make_abi(4)),
                                    VCPKG_LINE_INFO);
 
@@ -451,7 +470,8 @@ TEST_CASE ("files cache manager stores without size management if the lock is ta
     REQUIRE(lock);
 
     SinkBufferedDiagnosticContext context{null_sink};
-    FilesCacheManager manager(context, real_filesystem, cache.root);
+    // Give up after the first attempt instead of waiting for the default timeout
+    FilesCacheManager manager(context, real_filesystem, cache.root, std::chrono::seconds(0));
     CHECK(store(manager, cache, make_abi(1), 2000, context) == FilesCacheStoreResult::Stored);
     CHECK(!context.lines.empty());
     CHECK(!context.any_errors());
