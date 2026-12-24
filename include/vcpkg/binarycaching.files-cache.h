@@ -71,7 +71,7 @@ namespace vcpkg
     /**
      * Stores archives in a "files" binary cache while enforcing the limits configured in "<root>/settings.json". The
      * cache may be shared by several vcpkg instances, also on different machines. If the settings file doesn't exist,
-     * it is created with default settings.
+     * it is created with settings that don't limit the size of the cache.
      *
      * All changes are made while holding the cache-wide lock "<root>/sync/lock":
      * 1. Read the journal of changes that other instances made since the last read.
@@ -87,9 +87,13 @@ namespace vcpkg
      * Journal files can be read without the lock: file n is complete once file n+1 exists, because the writer of file n
      * closes it before it releases the lock. So most of the journal is read before the lock is taken, which keeps the
      * time the lock is held short.
-     * The first file of a generation lists all archives. When a generation becomes too long, a new generation is
-     * started and the last file of the old generation points to it with a line "><generation>". The first generation is
-     * created from a scan of the cache. Only completed archives in the cache layout are ever deleted.
+     * The first file of a generation lists all archives. It is written under a temporary name and renamed into place,
+     * so it is never incomplete, and a generation without it is ignored. When a generation becomes too long, a new
+     * generation is started: the last file of the old generation points to it with a line "><generation>", and only
+     * then is its first file written. If an instance stops in between, the next instance that follows the pointer
+     * writes the first file. The first generation is created from a scan of the cache. Once per run, archives that are
+     * in the cache but not in the journal, e.g. because they were stored without the lock, are added to the journal.
+     * Only completed archives in the cache layout are ever deleted.
      */
     struct FilesCacheManager
     {
@@ -132,10 +136,17 @@ namespace vcpkg
         bool sync_with_journal();
         bool find_current_generation();
         void enter_generation(uint64_t generation);
+        void reset_state();
         void apply_journal_line(StringView line);
-        bool start_new_generation(bool scan_cache);
+        uint64_t create_generation_directory();
+        bool start_new_generation();
+        bool point_to_new_generation();
+        bool write_first_journal_file(uint64_t generation);
         void finish_transaction();
         bool make_space_for(uint64_t file_size);
+        std::vector<Path> list_archives() const;
+        bool stat_archive(const Path& path, uint64_t& size, int64_t& time) const;
+        void track_if_untracked(std::string abi, const Path& path);
 
         Path generation_path(uint64_t generation) const;
         Path journal_path(uint64_t generation, uint64_t sequence) const;
@@ -166,6 +177,11 @@ namespace vcpkg
         // The journal generation and the last sequence number that was read; 0 if none.
         uint64_t m_generation = 0;
         uint64_t m_sequence = 0;
+        // True if the current generation was entered from the previous one and its first file wasn't read yet; the
+        // state is then the state at the end of the previous generation.
+        bool m_followed_redirect = false;
+        // True once the cache was checked for archives that are not in the journal during this run
+        bool m_untracked_archives_checked = false;
         // The journal file reserved for the current change, and the lines to write to it
         WriteFilePointer m_reserved_journal_file;
         std::string m_pending_journal_lines;

@@ -37,6 +37,14 @@ namespace
         return std::all_of(text.begin(), text.end(), ParserBase::is_hex_digit_lower);
     }
 
+    // Writes content to the file and closes it. Returns false if the content may not have been written completely.
+    bool write_and_close(WriteFilePointer& file, StringView content)
+    {
+        const bool written = file.write(content.data(), 1, content.size()) == content.size();
+        const bool closed = file.try_close();
+        return written && closed;
+    }
+
     StringView delete_policy_name(FilesCacheSettings::DeletePolicy policy)
     {
         switch (policy)
@@ -167,12 +175,13 @@ namespace
         return !ec && new_access_time > old_access_time;
     }
 
+    // Creates a settings file that doesn't limit the size of the cache, so that caches created by earlier versions of
+    // vcpkg keep their behavior. The file shows the user which settings exist.
     FilesCacheSettings create_default_settings_file(DiagnosticContext& context,
                                                     const Filesystem& fs,
                                                     const Path& settings_path)
     {
         FilesCacheSettings settings;
-        settings.delete_policy = FilesCacheSettings::DeletePolicy::OldestModificationDate;
         fs.create_directories(settings_path.parent_path(), IgnoreErrors{});
 
         // Write the settings to a temporary file first and rename it into place, so that concurrent instances never
@@ -180,18 +189,14 @@ namespace
         const Path temp_path = fmt::format("{}.{}.tmp", settings_path.native(), generate_random_UUID());
         if (!write_settings_file(context, fs, temp_path, settings))
         {
+            fs.remove(temp_path, IgnoreErrors{});
             return settings;
         }
 
-        if (is_access_time_updated(fs, temp_path))
-        {
-            settings.delete_policy = FilesCacheSettings::DeletePolicy::OldestAccessDate;
-            if (!write_settings_file(context, fs, temp_path, settings))
-            {
-                fs.remove(temp_path, IgnoreErrors{});
-                return settings;
-            }
-        }
+        // Recommend the policy that works on this file system
+        const auto recommended_policy = is_access_time_updated(fs, temp_path)
+                                            ? FilesCacheSettings::DeletePolicy::OldestAccessDate
+                                            : FilesCacheSettings::DeletePolicy::OldestModificationDate;
 
         std::error_code ec;
         fs.rename(temp_path, settings_path, ec);
@@ -200,8 +205,13 @@ namespace
             // Probably another instance created the settings file concurrently, which is fine.
             Debug::println("Failed to rename ", temp_path, " to ", settings_path, ": ", ec.message());
             fs.remove(temp_path, IgnoreErrors{});
+            return settings;
         }
 
+        context.report(DiagnosticLine{DiagKind::None,
+                                      msg::format(msgFileCacheSettingsCreated,
+                                                  msg::path = settings_path,
+                                                  msg::value = delete_policy_name(recommended_policy))});
         return settings;
     }
 
@@ -326,8 +336,15 @@ namespace vcpkg
                                                    std::error_code& ec)
     {
         std::unique_ptr<IExclusiveFileLock> lock;
+        std::vector<Path> listed_archives;
         if (m_settings.deletion_enabled())
         {
+            if (!m_untracked_archives_checked)
+            {
+                // Listing the cache can take a while, so it is done without the lock
+                listed_archives = list_archives();
+            }
+
             catch_up_without_lock();
             lock = take_lock(context);
         }
@@ -344,12 +361,24 @@ namespace vcpkg
             return stored ? FilesCacheStoreResult::Stored : FilesCacheStoreResult::AlreadyPresent;
         }
 
+        if (!m_untracked_archives_checked)
+        {
+            // Once per run, so that archives which were stored without the journal (by older versions of vcpkg, by
+            // instances that couldn't take the lock or by hand) count towards the limits.
+            m_untracked_archives_checked = true;
+            for (const auto& path : listed_archives)
+            {
+                track_if_untracked(path.stem().to_string(), path);
+            }
+        }
+
         FilesCacheStoreResult result;
         if (m_fs.exists(archive_path, IgnoreErrors{}))
         {
             // Archives with the same abi are equivalent, so keep the existing one instead of deleting other archives
             // to make space for a replacement.
             m_fs.remove(staged_path, IgnoreErrors{});
+            track_if_untracked(package_abi.to_string(), archive_path);
             result = FilesCacheStoreResult::AlreadyPresent;
         }
         else if (!make_space_for(file_size))
@@ -461,6 +490,13 @@ namespace vcpkg
             return false;
         }
 
+        if (m_sequence == 0)
+        {
+            // The first journal file of a generation lists all archives
+            reset_state();
+            m_followed_redirect = false;
+        }
+
         ++m_sequence;
         // A journal file that a crashed instance didn't finish ends with an incomplete line, which is ignored.
         size_t line_start = 0;
@@ -474,7 +510,10 @@ namespace vcpkg
                 auto next_generation = Strings::strto<uint64_t>(line.substr(1));
                 if (next_generation && *next_generation.get() > m_generation)
                 {
+                    // The state is kept until the first file of the new generation is read, so that it can be
+                    // written if the instance that started the generation didn't write it; see sync_with_journal()
                     enter_generation(*next_generation.get());
+                    m_followed_redirect = true;
                 }
                 else
                 {
@@ -493,10 +532,10 @@ namespace vcpkg
     // m_reserved_journal_file. Must be called while holding the lock. Returns false if the journal can't be used.
     bool FilesCacheManager::sync_with_journal()
     {
-        if (m_generation == 0 && !find_current_generation())
+        if (m_generation == 0 && !find_current_generation() && !start_new_generation())
         {
-            // There is no journal yet
-            return start_new_generation(true);
+            // There is no journal and none could be created
+            return false;
         }
 
         // How often to retry reading a journal file that exists according to the server but not according to the
@@ -517,63 +556,58 @@ namespace vcpkg
                 return false;
             }
 
+            if (m_sequence == 0 && m_followed_redirect && m_fs.is_directory(generation_path(m_generation)))
+            {
+                // The previous generation points to this one, but the instance that started it stopped before it
+                // wrote the first file. The current state is the state at the end of the previous generation, which
+                // is what the first file lists.
+                if (!write_first_journal_file(m_generation))
+                {
+                    return false;
+                }
+
+                m_followed_redirect = false;
+                m_sequence = 1;
+                continue;
+            }
+
             // Reserve the next journal file. The exclusive creation is checked by the server, so if it succeeds, all
             // journal files were read.
             m_reserved_journal_file = WriteFilePointer(path, Append::NO, Overwrite::NO, ec);
-            if (!ec)
+            if (ec)
             {
-                break;
-            }
-
-            if (ec == std::errc::file_exists && stale_cache_retries-- > 0)
-            {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                continue;
-            }
-
-            if (ec == std::errc::no_such_file_or_directory)
-            {
-                // The generation was deleted because this instance didn't read the journal for a long time
-                m_generation = 0;
-                if (!find_current_generation())
+                if (ec == std::errc::file_exists && stale_cache_retries-- > 0)
                 {
-                    return start_new_generation(true);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    continue;
                 }
-                continue;
-            }
 
-            Debug::println("Failed to create ", path, ": ", ec.message());
-            return false;
-        }
+                if (ec == std::errc::no_such_file_or_directory)
+                {
+                    // The generation was deleted because this instance didn't read the journal for a long time
+                    m_generation = 0;
+                    if (!find_current_generation() && !start_new_generation())
+                    {
+                        return false;
+                    }
+                    continue;
+                }
 
-        if (m_sequence >= MAX_JOURNAL_FILES_PER_GENERATION)
-        {
-            // Point the old generation to the new one with the reserved journal file
-            const auto old_generation = m_generation;
-            auto reserved = std::move(m_reserved_journal_file);
-            if (!start_new_generation(false))
-            {
-                reserved.close();
-                m_fs.remove(reserved.path(), IgnoreErrors{});
+                Debug::println("Failed to create ", path, ": ", ec.message());
                 return false;
             }
 
-            const auto line = fmt::format(">{}\n", m_generation);
-            reserved.write(line.data(), 1, line.size());
-            reserved.close();
-
-            // Instances that are behind follow the journal from the previous generation; older ones are deleted
-            for (const auto& dir : m_fs.get_directories_non_recursive(m_sync_root_dir, IgnoreErrors{}))
+            if (m_sequence < MAX_JOURNAL_FILES_PER_GENERATION)
             {
-                auto generation = Strings::strto<uint64_t>(dir.filename());
-                if (generation && *generation.get() < old_generation)
-                {
-                    m_fs.remove_all(dir, IgnoreErrors{});
-                }
+                return true;
             }
-        }
 
-        return true;
+            if (!point_to_new_generation())
+            {
+                return false;
+            }
+            // Continue in the new generation: write its first file and reserve its second one
+        }
     }
 
     // Finds the newest journal generation by scanning the sync directory. If the listing of the directory is outdated,
@@ -600,14 +634,19 @@ namespace vcpkg
         return true;
     }
 
+    // The state is replaced when the first journal file of the generation is read
     void FilesCacheManager::enter_generation(uint64_t generation)
     {
-        // The first journal file of a generation lists all archives
+        m_generation = generation;
+        m_sequence = 0;
+        m_followed_redirect = false;
+    }
+
+    void FilesCacheManager::reset_state()
+    {
         m_archives.clear();
         m_deletion_queue = {};
         m_current_size = 0;
-        m_generation = generation;
-        m_sequence = 0;
     }
 
     void FilesCacheManager::apply_journal_line(StringView line)
@@ -635,9 +674,9 @@ namespace vcpkg
         }
     }
 
-    // Starts a new journal generation whose first file lists all archives, either found by scanning the cache or from
-    // the current state, and reserves its second journal file.
-    bool FilesCacheManager::start_new_generation(bool scan_cache)
+    // Creates the directory of a new generation and returns its number, or 0 if that fails. Directories that exist,
+    // e.g. because an instance stopped while starting a generation, are skipped.
+    uint64_t FilesCacheManager::create_generation_directory()
     {
         uint64_t generation = m_generation;
         std::error_code ec;
@@ -646,106 +685,126 @@ namespace vcpkg
             ++generation;
             if (m_fs.create_directory(generation_path(generation), ec))
             {
-                break;
+                return generation;
             }
-            // false without an error means the directory exists, e.g. because an instance crashed while starting it
+            // false without an error means the directory exists
         } while (!ec);
 
-        if (ec)
+        Debug::println("Failed to create ", generation_path(generation), ": ", ec.message());
+        return 0;
+    }
+
+    // Starts a new generation whose first file lists the archives found by scanning the cache
+    bool FilesCacheManager::start_new_generation()
+    {
+        const auto generation = create_generation_directory();
+        if (generation == 0)
         {
-            Debug::println("Failed to create ", generation_path(generation), ": ", ec.message());
             return false;
         }
 
-        std::string content;
-        if (!scan_cache)
+        reset_state();
+        for (const auto& path : list_archives())
         {
-            for (const auto& archive : m_archives)
+            uint64_t size;
+            int64_t time;
+            if (stat_archive(path, size, time))
             {
-                fmt::format_to(std::back_inserter(content),
-                               "+{};{};{}\n",
-                               archive.first,
-                               archive.second.size,
-                               file_time_to_unix_seconds(archive.second.time));
-            }
-        }
-        else
-        {
-            enter_generation(generation);
-            // Only completed archives in the "<root>/<abi prefix>/<abi>.zip" layout are managed. Other files, such as
-            // in-progress uploads ("<abi>.zip.<uuid>"), the sync directory or files of the user, are never deleted.
-            for (const auto& parent_dir : m_fs.get_directories_non_recursive(m_archives_root_dir, IgnoreErrors{}))
-            {
-                const auto prefix = parent_dir.filename();
-                if (prefix.size() != 2 || !is_lower_hex(prefix))
-                {
-                    continue;
-                }
-
-                for (const auto& path : m_fs.get_regular_files_non_recursive(parent_dir, IgnoreErrors{}))
-                {
-                    const auto abi = path.stem();
-                    if (path.extension() != ".zip" || !is_valid_package_abi(abi) || !Strings::starts_with(abi, prefix))
-                    {
-                        continue;
-                    }
-
-                    // A fresh error code per archive: one that vanished must not cause the following ones to be skipped
-                    std::error_code archive_ec;
-                    const auto size = m_fs.file_size(path, archive_ec);
-                    if (archive_ec)
-                    {
-                        continue;
-                    }
-                    const auto time = m_settings.last_time(m_fs, path, archive_ec);
-                    if (archive_ec)
-                    {
-                        continue;
-                    }
-
-                    add_archive(abi.to_string(), size, time);
-                    fmt::format_to(
-                        std::back_inserter(content), "+{};{};{}\n", abi, size, file_time_to_unix_seconds(time));
-                }
+                add_archive(path.stem().to_string(), size, time);
             }
         }
 
-        // Undoes the new generation, so that no instance uses an incomplete one. If the cache was scanned, the state is
-        // discarded and the next attempt starts over; otherwise this instance stays in the previous generation.
-        const auto abandon_generation = [&](const Path& failed_path) {
-            Debug::println("Failed to create ", failed_path, ": ", ec.message());
-            m_reserved_journal_file = WriteFilePointer();
+        if (!write_first_journal_file(generation))
+        {
+            // No instance can find the generation without its first file, so it can be deleted
             m_fs.remove_all(generation_path(generation), IgnoreErrors{});
-            if (scan_cache)
-            {
-                enter_generation(0);
-            }
+            reset_state();
+            enter_generation(0);
             return false;
-        };
-
-        const auto first_path = journal_path(generation, 1);
-        WriteFilePointer first_file(first_path, Append::NO, Overwrite::NO, ec);
-        if (ec)
-        {
-            return abandon_generation(first_path);
-        }
-        const bool written = first_file.write(content.data(), 1, content.size()) == content.size();
-        first_file.close();
-        if (!written)
-        {
-            ec = std::make_error_code(std::errc::io_error);
-            return abandon_generation(first_path);
         }
 
-        const auto second_path = journal_path(generation, 2);
-        m_reserved_journal_file = WriteFilePointer(second_path, Append::NO, Overwrite::NO, ec);
-        if (ec)
-        {
-            return abandon_generation(second_path);
-        }
-
-        m_generation = generation;
+        enter_generation(generation);
         m_sequence = 1;
+        return true;
+    }
+
+    // Starts a new generation and points the current one to it with the reserved journal file. The first file of the
+    // new generation is written afterwards by sync_with_journal(). That way, no instance can find the new generation
+    // before the previous one points to it, which would leave the instances that are in the previous generation behind.
+    bool FilesCacheManager::point_to_new_generation()
+    {
+        const auto old_generation = m_generation;
+        const auto new_generation = create_generation_directory();
+        auto reserved = std::move(m_reserved_journal_file);
+        const Path reserved_path = reserved.path();
+        if (new_generation != 0 && write_and_close(reserved, fmt::format(">{}\n", new_generation)))
+        {
+            // Instances that are behind follow the journal from the previous generation; older ones are deleted
+            for (const auto& dir : m_fs.get_directories_non_recursive(m_sync_root_dir, IgnoreErrors{}))
+            {
+                auto generation = Strings::strto<uint64_t>(dir.filename());
+                if (generation && *generation.get() < old_generation)
+                {
+                    m_fs.remove_all(dir, IgnoreErrors{});
+                }
+            }
+
+            enter_generation(new_generation);
+            m_followed_redirect = true;
+            return true;
+        }
+
+        Debug::println("Failed to write ", reserved_path);
+        reserved.try_close();
+        std::error_code ec;
+        m_fs.remove(reserved_path, ec);
+        if (!ec && new_generation != 0)
+        {
+            // Nothing points to the new generation anymore
+            m_fs.remove_all(generation_path(new_generation), IgnoreErrors{});
+        }
+        // Otherwise the pointer may have been written; instances that follow it write the first file of the new
+        // generation
+        return false;
+    }
+
+    // Writes the first journal file of a generation, which lists all archives. It is written under another name and
+    // renamed into place, so that an instance that stops while writing it doesn't leave an incomplete list behind.
+    bool FilesCacheManager::write_first_journal_file(uint64_t generation)
+    {
+        std::string content;
+        for (const auto& archive : m_archives)
+        {
+            fmt::format_to(std::back_inserter(content),
+                           "+{};{};{}\n",
+                           archive.first,
+                           archive.second.size,
+                           file_time_to_unix_seconds(archive.second.time));
+        }
+
+        const auto path = journal_path(generation, 1);
+        const Path temp_path = fmt::format("{}.{}.tmp", path.native(), generate_random_UUID());
+        std::error_code ec;
+        WriteFilePointer file(temp_path, Append::NO, Overwrite::NO, ec);
+        if (!ec)
+        {
+            if (write_and_close(file, content))
+            {
+                m_fs.rename(temp_path, path, ec);
+            }
+            else
+            {
+                ec = std::make_error_code(std::errc::io_error);
+            }
+        }
+
+        if (ec)
+        {
+            Debug::println("Failed to write ", path, ": ", ec.message());
+            m_fs.remove(temp_path, IgnoreErrors{});
+            return false;
+        }
+
         return true;
     }
 
@@ -756,19 +815,97 @@ namespace vcpkg
             return;
         }
 
-        if (m_pending_journal_lines.empty())
+        const Path path = m_reserved_journal_file.path();
+        bool written = false;
+        if (!m_pending_journal_lines.empty())
         {
-            // Nobody has seen the reserved file, so its sequence number can be used again
-            const auto path = m_reserved_journal_file.path();
-            m_reserved_journal_file.close();
-            m_fs.remove(path, IgnoreErrors{});
+            written = write_and_close(m_reserved_journal_file, m_pending_journal_lines);
+            if (!written)
+            {
+                // e.g. the disk is full. Other instances learn about deleted archives when they try to delete them,
+                // and about the stored archive when they look for untracked archives.
+                Debug::println("Failed to write ", path);
+            }
+            m_pending_journal_lines.clear();
+        }
+
+        m_reserved_journal_file.try_close();
+        if (written)
+        {
+            ++m_sequence;
             return;
         }
 
-        m_reserved_journal_file.write(m_pending_journal_lines.data(), 1, m_pending_journal_lines.size());
-        m_reserved_journal_file.close();
-        m_pending_journal_lines.clear();
-        ++m_sequence;
+        // Nobody has read the reserved file, so its sequence number can be used again
+        std::error_code ec;
+        m_fs.remove(path, ec);
+        if (ec)
+        {
+            // The file stays, so it is part of the journal. Its complete lines are correct and an incomplete last line
+            // is ignored.
+            ++m_sequence;
+        }
+    }
+
+    // Lists the completed archives in the "<root>/<abi prefix>/<abi>.zip" layout. Only these archives are managed;
+    // other files, such as in-progress uploads ("<abi>.zip.<uuid>"), the sync directory or files of the user, are never
+    // deleted.
+    std::vector<Path> FilesCacheManager::list_archives() const
+    {
+        std::vector<Path> archives;
+        for (const auto& parent_dir : m_fs.get_directories_non_recursive(m_archives_root_dir, IgnoreErrors{}))
+        {
+            const auto prefix = parent_dir.filename();
+            if (prefix.size() != 2 || !is_lower_hex(prefix))
+            {
+                continue;
+            }
+
+            for (auto&& path : m_fs.get_regular_files_non_recursive(parent_dir, IgnoreErrors{}))
+            {
+                const auto abi = path.stem();
+                if (path.extension() == ".zip" && is_valid_package_abi(abi) && Strings::starts_with(abi, prefix))
+                {
+                    archives.push_back(std::move(path));
+                }
+            }
+        }
+
+        return archives;
+    }
+
+    // Gets the size and the time of an archive. Returns false if that fails, e.g. because the archive doesn't exist.
+    bool FilesCacheManager::stat_archive(const Path& path, uint64_t& size, int64_t& time) const
+    {
+        std::error_code ec;
+        size = m_fs.file_size(path, ec);
+        if (ec)
+        {
+            return false;
+        }
+
+        time = m_settings.last_time(m_fs, path, ec);
+        return !ec;
+    }
+
+    // Records an archive that is in the cache but not in the journal. Must be called while holding the lock.
+    void FilesCacheManager::track_if_untracked(std::string abi, const Path& path)
+    {
+        if (m_archives.find(abi) != m_archives.end())
+        {
+            return;
+        }
+
+        uint64_t size;
+        int64_t time;
+        if (!stat_archive(path, size, time))
+        {
+            return;
+        }
+
+        Debug::println("Found untracked archive ", path);
+        m_pending_journal_lines += fmt::format("+{};{};{}\n", abi, size, file_time_to_unix_seconds(time));
+        add_archive(std::move(abi), size, time);
     }
 
     bool FilesCacheManager::make_space_for(uint64_t file_size)
@@ -813,6 +950,8 @@ namespace vcpkg
         Debug::print(fmt::format("{:<25}{:>20}\n", "size_to_free", size_to_free));
         Debug::print(fmt::format("{:<25}{:>20}\n", "disk_to_free", disk_to_free));
 
+        // Archives that couldn't be deleted; they are queued again afterwards, so that each is tried only once
+        std::vector<QueueEntry> not_deleted;
         while (!m_deletion_queue.empty() &&
                ((can_fit && (size_to_free > 0 || disk_to_free > 0)) || m_deletion_queue.top().time < oldest_date))
         {
@@ -848,20 +987,25 @@ namespace vcpkg
                 m_fs.remove(path, ec);
                 if (ec)
                 {
-                    // Stop tracking the archive anyway, so that an archive which can't be deleted doesn't cause all
-                    // other archives to be deleted.
+                    // e.g. another instance is reading the archive on Windows. It still takes up space, so keep
+                    // counting it, delete the next oldest archive instead and try this one again next time.
                     Debug::println("Failed to delete ", path, " from the binary cache: ", ec.message());
+                    not_deleted.push_back(std::move(entry));
+                    continue;
                 }
-                else
-                {
-                    disk_to_free -= archive_size;
-                    m_pending_journal_lines += fmt::format("-{}\n", entry.abi);
-                }
+
+                disk_to_free -= archive_size;
+                m_pending_journal_lines += fmt::format("-{}\n", entry.abi);
             }
 
             size_to_free -= archive_size;
             m_current_size -= archive_size;
             m_archives.erase(it);
+        }
+
+        for (auto& entry : not_deleted)
+        {
+            m_deletion_queue.push(std::move(entry));
         }
 
         return can_fit && size_to_free <= 0 && disk_to_free <= 0;

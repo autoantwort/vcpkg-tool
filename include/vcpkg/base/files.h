@@ -98,6 +98,8 @@ namespace vcpkg
         ExpectedL<Unit> try_seek_to(long long offset, int origin);
 
         void close() noexcept;
+        // Like close(), but returns false instead of exiting if buffered data can't be written
+        bool try_close() noexcept;
 
         ~FilePointer();
     };

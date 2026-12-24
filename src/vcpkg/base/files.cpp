@@ -1443,6 +1443,19 @@ namespace vcpkg
         }
     }
 
+    bool FilePointer::try_close() noexcept
+    {
+        if (!m_fs)
+        {
+            return true;
+        }
+
+        const bool closed = ::fclose(m_fs) == 0;
+        // The stream is released even if fclose fails
+        m_fs = 0;
+        return closed;
+    }
+
     FilePointer::~FilePointer() { close(); }
 
     ReadFilePointer::ReadFilePointer() noexcept = default;

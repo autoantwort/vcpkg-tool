@@ -1420,6 +1420,14 @@ DECLARE_MESSAGE(FileCacheLockFailed,
                 (msg::path),
                 "",
                 "Failed to take the lock {path}. The size of this binary cache will not be limited during this run.")
+DECLARE_MESSAGE(FileCacheSettingsCreated,
+                (msg::path, msg::value),
+                "{value} is a delete policy, for example 'OldestAccessDate'. 'delete-policy', 'max-size-in-gb', "
+                "'max-age-in-days' and 'keep-available-in-percentage' are JSON field names and should not be "
+                "localized.",
+                "Created {path}. The size of this binary cache is not limited. To limit it, set 'delete-policy' to "
+                "'{value}' and set at least one of 'max-size-in-gb', 'max-age-in-days' or "
+                "'keep-available-in-percentage'.")
 DECLARE_MESSAGE(FileCacheSettingsInvalid,
                 (),
                 "",
