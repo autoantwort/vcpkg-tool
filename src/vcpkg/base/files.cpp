@@ -4408,13 +4408,27 @@ namespace vcpkg
             PosixFd fd;
             Path p;
             bool locked = false;
-            ExclusiveFileLock(const Path& path, std::error_code& ec)
-                : fd(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH, ec), p(path)
-            {
-            }
+            ExclusiveFileLock(const Path& path, std::error_code& ec) : p(path) { ec.clear(); }
 
+            // The file is opened for each attempt and closed again if the attempt fails. On a network share, Windows
+            // takes the lock by opening the file without sharing it. That fails while any other client has the file
+            // open, so an instance that waits for the lock must not keep the file open. Conversely, while Windows
+            // holds the lock, the Linux CIFS client fails to open the file with EBUSY.
             Optional<bool> lock_attempt(DiagnosticContext& context)
             {
+                std::error_code ec;
+                fd = PosixFd(p.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH, ec);
+                if (ec)
+                {
+                    if (ec == std::errc::device_or_resource_busy)
+                    {
+                        return false;
+                    }
+
+                    context.report_error(format_filesystem_call_error(ec, "take_exclusive_file_lock", {p}));
+                    return nullopt;
+                }
+
                 if (fd.flock(LOCK_EX | LOCK_NB) == 0)
                 {
                     locked = true;
@@ -4422,6 +4436,7 @@ namespace vcpkg
                 }
 
                 auto err = errno;
+                fd.close();
                 // The Linux CIFS client reports a lock held by another client as EACCES instead of EWOULDBLOCK.
                 if (err == EWOULDBLOCK || err == EACCES)
                 {

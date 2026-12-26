@@ -436,12 +436,13 @@ namespace vcpkg
 
         if (!lock)
         {
-            auto message = msg::format(msgFileCacheLockFailed, msg::path = lock_path);
-            if (!lock_context.lines.empty())
+            context.report(
+                DiagnosticLine{DiagKind::Warning, msg::format(msgFileCacheLockFailed, msg::path = lock_path)});
+            // The reason is not an error of this run: the archives are still stored
+            for (const auto& line : lock_context.lines)
             {
-                message.append_raw('\n').append_raw(lock_context.to_string());
+                context.report(DiagnosticLine{DiagKind::Note, line.message_text()});
             }
-            context.report(DiagnosticLine{DiagKind::Warning, std::move(message)});
             // Don't wait for the lock again during this run
             m_settings.delete_policy = FilesCacheSettings::DeletePolicy::None;
         }

@@ -1419,7 +1419,8 @@ DECLARE_MESSAGE(FileCacheArchiveDoesNotFit,
 DECLARE_MESSAGE(FileCacheLockFailed,
                 (msg::path),
                 "",
-                "Failed to take the lock {path}. The size of this binary cache will not be limited during this run.")
+                "Failed to take the lock {path}. Archives are still stored, but the size of this binary cache will not "
+                "be limited during this run.")
 DECLARE_MESSAGE(FileCacheSettingsCreated,
                 (msg::path, msg::value),
                 "{value} is a delete policy, for example 'OldestAccessDate'. 'delete-policy', 'max-size-in-gb', "

@@ -8,6 +8,7 @@
 #include <vcpkg/base/message_sinks.h>
 #include <vcpkg/base/strings.h>
 
+#include <atomic>
 #include <iostream>
 #include <random>
 #include <thread>
@@ -16,6 +17,7 @@
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <signal.h>
+#include <unistd.h>
 
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -1184,6 +1186,74 @@ TEST_CASE ("exclusive file lock waits while the lock file is delete pending", "[
     CHECK_FALSE(fs.exists(lock_path, IgnoreErrors{}));
 }
 #endif // ^^^ _WIN32
+
+#if defined(__linux__)
+namespace
+{
+    // Counts the file descriptors of this process that refer to path
+    int count_open_descriptors(const std::string& path)
+    {
+        int count = 0;
+        char target[4096];
+        for (int fd = 0; fd < 1024; ++fd)
+        {
+            const auto link = "/proc/self/fd/" + std::to_string(fd);
+            const auto length = ::readlink(link.c_str(), target, sizeof(target));
+            if (length > 0 && std::string(target, static_cast<size_t>(length)) == path)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+}
+
+TEST_CASE ("exclusive file lock does not keep the file open while it waits", "[files]")
+{
+    // On a network share, Windows takes the lock by opening the file without sharing it, which fails while any other
+    // client has the file open. So an instance that waits for the lock must close the file between its attempts.
+    urbg_t urbg;
+    auto& fs = setup();
+    const auto lock_path = base_temporary_directory() / get_random_filename(urbg, "_waiting_lock");
+    INFO("lock file is: " << lock_path.native());
+
+    SinkBufferedDiagnosticContext context{null_sink};
+    auto holder = fs.try_take_exclusive_file_lock(context, lock_path);
+    REQUIRE(holder);
+    REQUIRE(count_open_descriptors(lock_path.native()) == 1);
+
+    std::atomic<bool> waiting{true};
+    int samples = 0;
+    int samples_with_waiter = 0;
+    std::thread sampler([&] {
+        while (waiting)
+        {
+            ++samples;
+            if (count_open_descriptors(lock_path.native()) > 1)
+            {
+                ++samples_with_waiter;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    });
+
+    // flock() locks belong to the open file, so a second attempt in this process waits as well and gives up
+    SinkBufferedDiagnosticContext waiter_context{null_sink};
+    auto waiter = fs.try_take_exclusive_file_lock(waiter_context, lock_path);
+    waiting = false;
+    sampler.join();
+    CHECK_FALSE(waiter);
+    CHECK(!waiter_context.lines.empty());
+
+    // The file is open only for the moment of each attempt
+    INFO("samples: " << samples << ", with the waiter's descriptor: " << samples_with_waiter);
+    REQUIRE(samples > 20);
+    CHECK(samples_with_waiter * 4 < samples);
+
+    holder.reset();
+    fs.remove(lock_path, VCPKG_LINE_INFO);
+}
+#endif // ^^^ __linux__
 
 TEST_CASE ("LinesCollector", "[files]")
 {
